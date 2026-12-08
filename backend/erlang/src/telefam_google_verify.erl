@@ -62,11 +62,18 @@ validate_claims(Claims, AllowedIssuers, ExpectedAud, ExpectedNonce) ->
         _ -> telefam_crypto:constant_time_equals(Nonce, ExpectedNonce) orelse
              telefam_crypto:constant_time_equals(Nonce, telefam_crypto:sha256_hex(ExpectedNonce))
     end,
-    case {lists:member(Iss, AllowedIssuers), Aud =:= ExpectedAud orelse ExpectedAud =:= <<>>, Exp > Now, byte_size(Sub) > 0, NonceOk} of
+    IssuerOk = lists:member(Iss, AllowedIssuers),
+    AudienceOk = Aud =:= ExpectedAud orelse ExpectedAud =:= <<>>,
+    ExpiryOk = Exp > Now,
+    SubjectOk = byte_size(Sub) > 0,
+    case {IssuerOk, AudienceOk, ExpiryOk, SubjectOk, NonceOk} of
         {true, true, true, true, true} ->
             {ok, #{sub => Sub, email => Email, name => Name}};
-        _ ->
-            {error, claims_validation_failed}
+        {false, _, _, _, _} -> {error, invalid_issuer};
+        {_, false, _, _, _} -> {error, invalid_audience};
+        {_, _, false, _, _} -> {error, expired_token};
+        {_, _, _, false, _} -> {error, missing_subject};
+        {_, _, _, _, false} -> {error, invalid_nonce}
     end.
 
 fetch_jwks(Provider, Url) ->

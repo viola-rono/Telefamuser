@@ -209,13 +209,30 @@ handle_oidc_verify(Provider, Endpoint, Req0, DeviceHash, IpHmac, Platform, State
                         expires_in => ExpiresIn,
                         account_recovered => WasRecovered
                     }), State);
-                {error, _} ->
+                {error, Reason} ->
+                    log_google_verification_failure(Provider, Reason),
                     telefam_db:log_audit(<<"oidc_verify">>, undefined, DeviceHash, IpHmac, undefined, Endpoint, {401, <<"denied">>}),
                     reply_json(Req1, 401, #{error => <<"verification_failed">>}, State)
             end;
         _ ->
             reply_json(Req1, 400, #{error => <<"bad_request">>}, State)
     end.
+
+log_google_verification_failure(google, Reason) ->
+    SafeCategory = case Reason of
+        malformed_id_token -> malformed_id_token;
+        invalid_signature -> invalid_signature;
+        unknown_signing_key -> unknown_signing_key;
+        invalid_issuer -> invalid_issuer;
+        invalid_audience -> invalid_audience;
+        expired_token -> expired_token;
+        missing_subject -> missing_subject;
+        invalid_nonce -> invalid_nonce;
+        _ -> other
+    end,
+    logger:warning("google_id_token_verification_failed category=~p", [SafeCategory]);
+log_google_verification_failure(_, _) ->
+    ok.
 
 read_limited_body(Req0) ->
     cowboy_req:read_body(Req0, #{length => 16384}).

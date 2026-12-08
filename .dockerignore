@@ -1,0 +1,17 @@
+.git
+.github
+.gradle
+**/.gradle
+**/build
+**/_build
+**/.cxx
+**/.externalNativeBuild
+**/.kotlin
+.env
+**/.env
+local.properties
+**/local.properties
+*.jks
+release-signing.txt
+*.apk
+*.aab

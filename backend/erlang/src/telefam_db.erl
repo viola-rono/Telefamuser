@@ -36,7 +36,7 @@
     get_web_profile_preview/1,
     log_audit/7,
     register_uploaded_media_asset/5,
-    create_post/3,
+    create_post/4,
     get_post_status/3,
     claim_next_media_job/0,
     mark_media_job_retry/3,
@@ -45,7 +45,7 @@
     get_media_asset_for_recombine/3,
     save_recombined_video/4,
     get_asset_subtitles/3,
-    search_fingerprints/3
+    search_fingerprints/4
 ]).
 
 with_rls_tx(Role, UserId, DeviceHex, Fun) ->
@@ -1829,4 +1829,3 @@ search_fingerprints(UserId, Role, QueryHex, Kind) ->
                 {ok, [#{asset_id => to_bin(Id), sha256 => to_bin(S), phash64 => to_bin(P), dhash64 => to_bin(D), matched_asset_id => to_bin(M), similarity_pct => Sim} || {Id, S, P, D, M, Sim} <- Rows]}
         end
     end).
-

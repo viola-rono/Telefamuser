@@ -45,7 +45,10 @@ generate_otp() ->
 
 generate_token() ->
     Bytes = crypto:strong_rand_bytes(32),
-    base64:encode(Bytes, #{mode => urlsafe, padding => false}).
+    Encoded = base64:encode(Bytes),
+    NoPadding = binary:replace(Encoded, <<"=">>, <<>>, [global]),
+    UrlSafe = binary:replace(binary:replace(NoPadding, <<"+">>, <<"-">>, [global]), <<"/">>, <<"_">>, [global]),
+    UrlSafe.
 
 constant_time_equals(A, B) when is_binary(A), is_binary(B), byte_size(A) =:= byte_size(B) ->
     crypto:hash_equals(A, B);

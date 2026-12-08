@@ -16,3 +16,6 @@
 local.properties
 .env
 debug.keystore
+/my-upload-key.jks
+/release-signing.txt
+/backend/erlang/_build/

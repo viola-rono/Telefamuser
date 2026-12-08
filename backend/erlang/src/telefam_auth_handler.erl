@@ -192,23 +192,17 @@ handle_oidc_verify(Provider, Endpoint, Req0, DeviceHash, IpHmac, Platform, State
                     Pepper = telefam_crypto:pepper(),
                     SubHmac = telefam_crypto:hmac_sha256_bin(Pepper, Sub),
                     EmailHmac = telefam_crypto:hmac_sha256_bin(Pepper, Email),
-                    {UserId, Role, WasRecovered} = telefam_db:upsert_user_by_provider(Provider, SubHmac, EmailHmac, Email, Name),
-                    {ok, Access, Refresh, ExpiresIn} = telefam_db:create_device_bound_session(UserId, Role, DeviceHash, Platform),
-                    Profile = case telefam_db:get_user_profile(UserId, Role) of
-                        {ok, P} -> P;
-                        _ -> #{user_id => list_to_binary(UserId), role => Role}
-                    end,
-                    case WasRecovered of
-                        true -> telefam_db:log_audit(<<"account_recovered">>, UserId, DeviceHash, IpHmac, undefined, Endpoint, {200, <<"success">>});
-                        false -> ok
-                    end,
-                    telefam_db:log_audit(<<"oidc_verify">>, UserId, DeviceHash, IpHmac, undefined, Endpoint, {200, <<"success">>}),
-                    reply_json(Req1, 200, maps:merge(Profile, #{
-                        access_token => Access,
-                        refresh_token => Refresh,
-                        expires_in => ExpiresIn,
-                        account_recovered => WasRecovered
-                    }), State);
+                    case telefam_db:upsert_user_by_provider(Provider, SubHmac, EmailHmac, Email, Name) of
+                        {UserId, Role, WasRecovered} ->
+                            complete_oidc_login(Provider, Endpoint, Req1, DeviceHash, IpHmac, Platform, State,
+                                UserId, Role, WasRecovered);
+                        {error, _} ->
+                            logger:warning("oidc_persistence_failed provider=~p category=database_transaction_failed", [Provider]),
+                            reply_json(Req1, 503, #{error => <<"service_unavailable">>}, State);
+                        _ ->
+                            logger:warning("oidc_persistence_failed provider=~p category=unexpected_result", [Provider]),
+                            reply_json(Req1, 503, #{error => <<"service_unavailable">>}, State)
+                    end;
                 {error, Reason} ->
                     log_google_verification_failure(Provider, Reason),
                     telefam_db:log_audit(<<"oidc_verify">>, undefined, DeviceHash, IpHmac, undefined, Endpoint, {401, <<"denied">>}),
@@ -216,6 +210,32 @@ handle_oidc_verify(Provider, Endpoint, Req0, DeviceHash, IpHmac, Platform, State
             end;
         _ ->
             reply_json(Req1, 400, #{error => <<"bad_request">>}, State)
+    end.
+
+complete_oidc_login(Provider, Endpoint, Req, DeviceHash, IpHmac, Platform, State, UserId, Role, WasRecovered) ->
+    case telefam_db:create_device_bound_session(UserId, Role, DeviceHash, Platform) of
+        {ok, Access, Refresh, ExpiresIn} ->
+            Profile = case telefam_db:get_user_profile(UserId, Role) of
+                {ok, P} -> P;
+                _ -> #{user_id => list_to_binary(UserId), role => Role}
+            end,
+            case WasRecovered of
+                true -> telefam_db:log_audit(<<"account_recovered">>, UserId, DeviceHash, IpHmac, undefined, Endpoint, {200, <<"success">>});
+                false -> ok
+            end,
+            telefam_db:log_audit(<<"oidc_verify">>, UserId, DeviceHash, IpHmac, undefined, Endpoint, {200, <<"success">>}),
+            reply_json(Req, 200, maps:merge(Profile, #{
+                access_token => Access,
+                refresh_token => Refresh,
+                expires_in => ExpiresIn,
+                account_recovered => WasRecovered
+            }), State);
+        {error, _} ->
+            logger:warning("oidc_persistence_failed provider=~p category=session_creation_failed", [Provider]),
+            reply_json(Req, 503, #{error => <<"service_unavailable">>}, State);
+        _ ->
+            logger:warning("oidc_persistence_failed provider=~p category=unexpected_session_result", [Provider]),
+            reply_json(Req, 503, #{error => <<"service_unavailable">>}, State)
     end.
 
 log_google_verification_failure(google, Reason) ->

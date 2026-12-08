@@ -49,20 +49,32 @@
 ]).
 
 with_rls_tx(Role, UserId, DeviceHex, Fun) ->
-    poolboy:transaction(telefam_db_pool, fun(Worker) ->
+    Result = poolboy:transaction(telefam_db_pool, fun(Worker) ->
         gen_server:call(Worker, {with_transaction, fun(Conn) ->
-            {ok, _, _} = epgsql:equery(Conn, "SELECT set_config('app.current_role', $1, true)", [Role]),
+            {ok, _, _} = db_equery(Conn, "SELECT set_config('app.current_role', $1, true)", [Role]),
             case UserId of
                 undefined -> ok;
-                Uid -> {ok, _, _} = epgsql:equery(Conn, "SELECT set_config('app.current_user_id', $1, true)", [Uid])
+                Uid -> {ok, _, _} = db_equery(Conn, "SELECT set_config('app.current_user_id', $1, true)", [Uid])
             end,
             case DeviceHex of
                 undefined -> ok;
-                DHex -> {ok, _, _} = epgsql:equery(Conn, "SELECT set_config('app.current_device_hash', $1, true)", [DHex])
+                DHex -> {ok, _, _} = db_equery(Conn, "SELECT set_config('app.current_device_hash', $1, true)", [DHex])
             end,
             Fun(Conn)
         end}, 8000)
-    end).
+    end),
+    case Result of
+        {rollback, _SafeToDiscard} -> {error, database_transaction_failed};
+        Other -> Other
+    end.
+
+%% epgsql 4.7.1 includes the command count for SELECT and RETURNING results.
+%% Keep the established internal shape used by telefam_db's query matches.
+db_equery(Conn, Sql, Params) ->
+    case epgsql:equery(Conn, Sql, Params) of
+        {ok, _Count, Columns, Rows} -> {ok, Columns, Rows};
+        Result -> Result
+    end.
 
 generate_random_username() ->
     <<N:64/unsigned-integer>> = crypto:strong_rand_bytes(8),
@@ -88,7 +100,7 @@ consume_otp_rate_limit(DeviceHashHex, IpHmacHex, PhoneHmacHex) ->
         DevKey = <<"d:", DeviceHashHex/binary>>,
         IpKey = <<"i:", IpHmacHex/binary>>,
         PhKey = <<"p:", PhoneHmacHex/binary>>,
-        {ok, _, [{Allowed, Hourly, Retry}]} = epgsql:equery(
+        {ok, _, [{Allowed, Hourly, Retry}]} = db_equery(
             Conn,
             "SELECT allowed, in_hourly_cooldown, retry_after_seconds FROM tf_consume_otp_rate_limit($1, $2, $3)",
             [DevKey, IpKey, PhKey]
@@ -98,12 +110,12 @@ consume_otp_rate_limit(DeviceHashHex, IpHmacHex, PhoneHmacHex) ->
 
 create_otp_challenge(PhoneHmac, DeviceHash, IpHmac, OtpHash) ->
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        {ok, _} = epgsql:equery(
+        {ok, _} = db_equery(
             Conn,
             "UPDATE otp_challenges SET used_at = NOW() WHERE phone_hmac = $1 AND device_id_hash = $2 AND used_at IS NULL",
             [PhoneHmac, DeviceHash]
         ),
-        {ok, 1} = epgsql:equery(
+        {ok, 1} = db_equery(
             Conn,
             "INSERT INTO otp_challenges (phone_hmac, device_id_hash, ip_hmac, otp_hash, expires_at) "
             "VALUES ($1, $2, $3, $4, NOW() + INTERVAL '5 minutes')",
@@ -114,7 +126,7 @@ create_otp_challenge(PhoneHmac, DeviceHash, IpHmac, OtpHash) ->
 
 verify_otp_challenge(PhoneHmac, DeviceHash, SubmittedOtpHash) ->
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT id, otp_hash, attempts, max_attempts FROM otp_challenges "
             "WHERE phone_hmac = $1 AND device_id_hash = $2 AND used_at IS NULL AND expires_at > NOW() "
@@ -128,14 +140,14 @@ verify_otp_challenge(PhoneHmac, DeviceHash, SubmittedOtpHash) ->
                     false ->
                         case telefam_crypto:constant_time_equals(StoredHash, SubmittedOtpHash) of
                             true ->
-                                {ok, 1} = epgsql:equery(
+                                {ok, 1} = db_equery(
                                     Conn,
                                     "UPDATE otp_challenges SET used_at = NOW() WHERE id = $1",
                                     [ChallengeId]
                                 ),
                                 ok;
                             false ->
-                                {ok, 1} = epgsql:equery(
+                                {ok, 1} = db_equery(
                                     Conn,
                                     "UPDATE otp_challenges SET attempts = attempts + 1 WHERE id = $1",
                                     [ChallengeId]
@@ -157,12 +169,12 @@ upsert_user_by_phone(PhoneHmac, PhonePlain, Platform) ->
 upsert_phone_with_unique_username(_Conn, _PhoneHmac, _PhonePlain, _EncKey, _Platform, 0) ->
     erlang:error(username_generation_exhausted);
 upsert_phone_with_unique_username(Conn, PhoneHmac, PhonePlain, EncKey, Platform, Retries) ->
-    WasDeleted = case epgsql:equery(Conn, "SELECT deleted_requested_at IS NOT NULL FROM users WHERE phone_hmac = $1", [PhoneHmac]) of
+    WasDeleted = case db_equery(Conn, "SELECT deleted_requested_at IS NOT NULL FROM users WHERE phone_hmac = $1", [PhoneHmac]) of
         {ok, _, [{true}]} -> true;
         _ -> false
     end,
     Handle = generate_random_username(),
-    case epgsql:equery(
+    case db_equery(
         Conn,
         "INSERT INTO users (phone_hmac, phone_encrypted, phone_verified, display_name_encrypted, username, auth_method) "
         "VALUES ($1, pgp_sym_encrypt($2, $3), TRUE, pgp_sym_encrypt('telefamuser', $3), $4, 'phone') "
@@ -194,7 +206,7 @@ upsert_user_by_provider(Provider, SubHmac, EmailHmac, EmailPlain, NamePlain) ->
 upsert_provider_with_unique_username(_Conn, _SubCol, _MethodBin, _SubHmac, _EmailHmac, _EmailPlain, _DefaultName, _EncKey, 0) ->
     erlang:error(username_generation_exhausted);
 upsert_provider_with_unique_username(Conn, SubCol, MethodBin, SubHmac, EmailHmac, EmailPlain, DefaultName, EncKey, Retries) ->
-    WasDeleted = case epgsql:equery(
+    WasDeleted = case db_equery(
         Conn,
         lists:flatten(io_lib:format("SELECT deleted_requested_at IS NOT NULL FROM users WHERE ~s = $1", [SubCol])),
         [SubHmac]
@@ -214,7 +226,7 @@ upsert_provider_with_unique_username(Conn, SubCol, MethodBin, SubHmac, EmailHmac
         "RETURNING id::text, role",
         [SubCol, SubCol]
     )),
-    case epgsql:equery(Conn, Sql, [SubHmac, EmailHmac, EmailPlain, EncKey, DefaultName, Handle, MethodBin]) of
+    case db_equery(Conn, Sql, [SubHmac, EmailHmac, EmailPlain, EncKey, DefaultName, Handle, MethodBin]) of
         {ok, _, [{UserId, Role}]} ->
             Pepper = telefam_crypto:pepper(),
             maybe_upsert_email_domain_signal(Conn, UserId, EmailPlain, Pepper),
@@ -229,7 +241,7 @@ create_device_bound_session(UserId, Role, DeviceHash, Platform) ->
     AccessHash = telefam_crypto:sha256_bin(AccessToken),
     RefreshHash = telefam_crypto:sha256_bin(RefreshToken),
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        {ok, _} = epgsql:equery(
+        {ok, _} = db_equery(
             Conn,
             "INSERT INTO user_devices (user_id, stable_device_id_hash, platform) "
             "VALUES ($1::uuid, $2, $3) "
@@ -237,13 +249,13 @@ create_device_bound_session(UserId, Role, DeviceHash, Platform) ->
             "last_seen_at = NOW(), platform = EXCLUDED.platform, revoked_at = NULL",
             [UserId, DeviceHash, Platform]
         ),
-        {ok, _} = epgsql:equery(
+        {ok, _} = db_equery(
             Conn,
             "UPDATE user_sessions SET revoked_at = NOW(), revocation_reason = 'superseded' "
             "WHERE user_id = $1::uuid AND device_id_hash = $2 AND revoked_at IS NULL",
             [UserId, DeviceHash]
         ),
-        {ok, 1} = epgsql:equery(
+        {ok, 1} = db_equery(
             Conn,
             "INSERT INTO user_sessions (user_id, device_id_hash, access_token_hash, refresh_token_hash, role, expires_at, refresh_expires_at) "
             "VALUES ($1::uuid, $2, $3, $4, $5, NOW() + INTERVAL '15 minutes', NOW() + INTERVAL '30 days')",
@@ -256,7 +268,7 @@ create_device_bound_session(UserId, Role, DeviceHash, Platform) ->
 validate_device_bound_session(AccessToken, DeviceHash) ->
     AccessHash = telefam_crypto:sha256_bin(AccessToken),
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT s.id::text, s.user_id::text, s.device_id_hash, s.role, s.revoked_at, s.expires_at > NOW(), "
             "(u.is_active AND u.deleted_requested_at IS NULL) "
@@ -269,7 +281,7 @@ validate_device_bound_session(AccessToken, DeviceHash) ->
                     {null, true, true, true} ->
                         {ok, #{session_id => SessionId, user_id => UserId, role => Role}};
                     {_, _, _, false} ->
-                        epgsql:equery(Conn, "UPDATE user_sessions SET revoked_at = NOW(), revocation_reason = 'device_mismatch' WHERE id = $1::uuid", [SessionId]),
+                        db_equery(Conn, "UPDATE user_sessions SET revoked_at = NOW(), revocation_reason = 'device_mismatch' WHERE id = $1::uuid", [SessionId]),
                         {error, device_mismatch};
                     _ ->
                         {error, session_invalid}
@@ -286,7 +298,7 @@ rotate_refresh_session(RefreshToken, DeviceHash) ->
     NewAccessHash = telefam_crypto:sha256_bin(NewAccess),
     NewRefreshHash = telefam_crypto:sha256_bin(NewRefresh),
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT s.id::text, s.user_id::text, s.device_id_hash, s.token_family_id::text, s.role, "
             "s.revoked_at, s.refresh_expires_at > NOW(), (u.is_active AND u.deleted_requested_at IS NULL) "
@@ -297,12 +309,12 @@ rotate_refresh_session(RefreshToken, DeviceHash) ->
             {ok, _, [{SessionId, UserId, StoredDevHash, FamilyId, Role, RevokedAt, NotExpired, UserActive}]} ->
                 case {RevokedAt, NotExpired, UserActive, telefam_crypto:constant_time_equals(StoredDevHash, DeviceHash)} of
                     {null, true, true, true} ->
-                        {ok, 1} = epgsql:equery(
+                        {ok, 1} = db_equery(
                             Conn,
                             "UPDATE user_sessions SET revoked_at = NOW(), revocation_reason = 'rotated' WHERE id = $1::uuid",
                             [SessionId]
                         ),
-                        {ok, 1} = epgsql:equery(
+                        {ok, 1} = db_equery(
                             Conn,
                             "INSERT INTO user_sessions (user_id, device_id_hash, token_family_id, access_token_hash, refresh_token_hash, role, expires_at, refresh_expires_at) "
                             "VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, NOW() + INTERVAL '15 minutes', NOW() + INTERVAL '30 days')",
@@ -310,7 +322,7 @@ rotate_refresh_session(RefreshToken, DeviceHash) ->
                         ),
                         {ok, NewAccess, NewRefresh, 900, UserId, Role};
                     _ ->
-                        epgsql:equery(
+                        db_equery(
                             Conn,
                             "UPDATE user_sessions SET revoked_at = NOW(), revocation_reason = 'reuse_detected' WHERE token_family_id = $1::uuid AND revoked_at IS NULL",
                             [FamilyId]
@@ -329,7 +341,7 @@ get_user_profile(UserId, Role) ->
     end).
 
 read_profile_in_conn(Conn, UserId, EncKey) ->
-    case epgsql:equery(
+    case db_equery(
         Conn,
         "SELECT id::text, role, auth_method, "
         "COALESCE(pgp_sym_decrypt(phone_encrypted, $2), ''), "
@@ -360,7 +372,7 @@ read_profile_in_conn(Conn, UserId, EncKey) ->
                   PrivFolScope, PrivFingScope, PrivSubsScope, PrivOnline, PrivTyping, PrivLastSeen,
                   PrivReadRec, PrivDeliv, NotifPush, NotifEmail, NotifSms,
                   PrefSuggested, PrefLang, PrefVideoQ}]} ->
-            {ok, _, CoverRows} = epgsql:equery(
+            {ok, _, CoverRows} = db_equery(
                 Conn,
                 "SELECT id::text, fingerprint_sha256 FROM user_media "
                 "WHERE user_id = $1::uuid AND media_kind = 'cover' "
@@ -434,7 +446,7 @@ update_user_profile(UserId, Role, #{
 }) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "UPDATE users SET "
             "display_name_encrypted = pgp_sym_encrypt($2, $8), "
@@ -461,7 +473,7 @@ update_user_profile(UserId, Role, #{
 link_verified_phone(UserId, Role, PhoneHmac, PhonePlain) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "UPDATE users SET phone_hmac = $2, phone_encrypted = pgp_sym_encrypt($3, $4), "
             "phone_verified = TRUE, updated_at = NOW() "
@@ -488,14 +500,14 @@ save_user_media(UserId, Role, Kind, #{
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
         OldFiles = case Kind of
             <<"avatar">> ->
-                {ok, _, OldRows} = epgsql:equery(
+                {ok, _, OldRows} = db_equery(
                     Conn,
                     "DELETE FROM user_media WHERE user_id = $1::uuid AND media_kind = 'avatar' RETURNING storage_filename",
                     [UserId]
                 ),
                 [F || {F} <- OldRows];
             <<"cover">> ->
-                {ok, _, [{Count}]} = epgsql:equery(
+                {ok, _, [{Count}]} = db_equery(
                     Conn,
                     "SELECT COUNT(*) FROM user_media WHERE user_id = $1::uuid AND media_kind = 'cover'",
                     [UserId]
@@ -505,7 +517,7 @@ save_user_media(UserId, Role, Kind, #{
                     false -> []
                 end
         end,
-        {ok, _, [{NewId}]} = epgsql:equery(
+        {ok, _, [{NewId}]} = db_equery(
             Conn,
             "INSERT INTO user_media (user_id, media_kind, storage_filename, mime_type, byte_size, width, height, fingerprint_sha256) "
             "VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8) RETURNING id::text",
@@ -513,7 +525,7 @@ save_user_media(UserId, Role, Kind, #{
         ),
         case Kind of
             <<"avatar">> ->
-                {ok, 1} = epgsql:equery(
+                {ok, 1} = db_equery(
                     Conn,
                     "UPDATE users SET avatar_media_id = $2::uuid, updated_at = NOW() WHERE id = $1::uuid",
                     [UserId, NewId]
@@ -525,7 +537,7 @@ save_user_media(UserId, Role, Kind, #{
 
 delete_cover_media(UserId, Role, MediaId) ->
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "DELETE FROM user_media WHERE id = $1::uuid AND user_id = $2::uuid AND media_kind = 'cover' "
             "RETURNING storage_filename",
@@ -538,7 +550,7 @@ delete_cover_media(UserId, Role, MediaId) ->
 
 get_media_file_for_read(UserId, Role, MediaId) ->
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT storage_filename, mime_type FROM user_media WHERE id = $1::uuid",
             [MediaId]
@@ -551,7 +563,7 @@ get_media_file_for_read(UserId, Role, MediaId) ->
 revoke_session_by_access_token(AccessToken, DeviceHash) ->
     AccessHash = telefam_crypto:sha256_bin(AccessToken),
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        {ok, _} = epgsql:equery(
+        {ok, _} = db_equery(
             Conn,
             "UPDATE user_sessions SET revoked_at = NOW(), revocation_reason = 'logout' "
             "WHERE access_token_hash = $1 AND device_id_hash = $2 AND revoked_at IS NULL",
@@ -563,7 +575,7 @@ revoke_session_by_access_token(AccessToken, DeviceHash) ->
 list_community_members(UserId, Role, Tab, Query, Sort, Limit, Offset) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        {ok, _, Rows} = epgsql:equery(
+        {ok, _, Rows} = db_equery(
             Conn,
             "SELECT user_id, display_name, username, avatar_media_id, i_follow, follows_me, suggestion_score "
             "FROM tf_list_community_members($1::uuid, $2, $3, $4, $5, $6, $7)",
@@ -604,7 +616,7 @@ toggle_follow_with_risk(UserId, Role, TargetUserId, Action, DeviceHash, IpHmac) 
             {error, cannot_follow_self};
         false ->
             with_rls_tx(Role, SelfUid, undefined, fun(Conn) ->
-                {ok, _, [{IsBlocked}]} = epgsql:equery(
+                {ok, _, [{IsBlocked}]} = db_equery(
                     Conn,
                     "SELECT EXISTS(SELECT 1 FROM user_blocks "
                     "WHERE (blocker_id = $1::uuid AND blocked_id = $2::uuid) "
@@ -615,7 +627,7 @@ toggle_follow_with_risk(UserId, Role, TargetUserId, Action, DeviceHash, IpHmac) 
                     true ->
                         {error, target_not_found};
                     false ->
-                        {ok, _, [{Allowed, RiskScore, RetryAfter, _Reason}]} = epgsql:equery(
+                        {ok, _, [{Allowed, RiskScore, RetryAfter, _Reason}]} = db_equery(
                             Conn,
                             "SELECT allowed, risk_score, retry_after_seconds, reason "
                             "FROM tf_evaluate_follow_action_risk($1::uuid, $2::uuid, $3, $4)",
@@ -627,14 +639,14 @@ toggle_follow_with_risk(UserId, Role, TargetUserId, Action, DeviceHash, IpHmac) 
                             true ->
                                 MutateRes = case Action of
                                     <<"follow">> ->
-                                        epgsql:equery(
+                                        db_equery(
                                             Conn,
                                             "INSERT INTO user_follows (follower_id, followee_id) VALUES ($1::uuid, $2::uuid) "
                                             "ON CONFLICT (follower_id, followee_id) DO NOTHING",
                                             [SelfUid, TargetBin]
                                         );
                                     <<"unfollow">> ->
-                                        epgsql:equery(
+                                        db_equery(
                                             Conn,
                                             "DELETE FROM user_follows WHERE follower_id = $1::uuid AND followee_id = $2::uuid",
                                             [SelfUid, TargetBin]
@@ -657,12 +669,12 @@ toggle_follow_with_risk(UserId, Role, TargetUserId, Action, DeviceHash, IpHmac) 
 
 read_follow_result(Conn, SelfUid, TargetBin, Action, RiskScore) ->
     IFollow = (Action =:= <<"follow">>),
-    {ok, _, [{FollowsMe}]} = epgsql:equery(
+    {ok, _, [{FollowsMe}]} = db_equery(
         Conn,
         "SELECT EXISTS(SELECT 1 FROM user_follows WHERE follower_id = $2::uuid AND followee_id = $1::uuid)",
         [SelfUid, TargetBin]
     ),
-    {ok, _, [{OwnerFollowingCount}]} = epgsql:equery(
+    {ok, _, [{OwnerFollowingCount}]} = db_equery(
         Conn,
         "SELECT following_count FROM users WHERE id = $1::uuid",
         [SelfUid]
@@ -716,7 +728,7 @@ maybe_upsert_country_signal(_, _, _, _) ->
     ok.
 
 upsert_contact_signal_in_conn(Conn, UserId, SignalType, SignalHmac, Weight) ->
-    _ = epgsql:equery(
+    _ = db_equery(
         Conn,
         "INSERT INTO user_contact_signals (user_id, signal_type, signal_hmac, weight) "
         "VALUES ($1::uuid, $2, $3, $4) "
@@ -732,7 +744,7 @@ to_bin(_) -> <<>>.
 get_public_profile(UserId, Role, TargetLookup) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT user_id, display_name, username, custom_nickname, bio, country_iso, avatar_media_id, "
             "followers_count, following_count, subscribers_count, "
@@ -742,7 +754,7 @@ get_public_profile(UserId, Role, TargetLookup) ->
             [UserId, TargetLookup, EncKey]
         ) of
             {ok, _, [{TargetUid, DisplayName, Username, CustomNickname, Bio, CountryIso, AvatarMediaId, Followers, Following, Subscribers, ShowFollowers, ShowFollowing, ShowSubscribers, IFollow, FollowsMe, IsSelf}]} ->
-                {ok, _, CoverRows} = epgsql:equery(
+                {ok, _, CoverRows} = db_equery(
                     Conn,
                     "SELECT id::text, fingerprint_sha256 FROM user_media "
                     "WHERE user_id = $1::uuid AND media_kind = 'cover' "
@@ -792,7 +804,7 @@ get_public_profile(UserId, Role, TargetLookup) ->
 list_profile_connections(UserId, Role, TargetUserId, Kind, Limit, Offset) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        {ok, _, Rows} = epgsql:equery(
+        {ok, _, Rows} = db_equery(
             Conn,
             "SELECT access_allowed, user_id, display_name, username, avatar_media_id, i_follow, follows_me "
             "FROM tf_list_profile_connections($1::uuid, $2::uuid, $3, $4, $5, $6)",
@@ -841,14 +853,14 @@ set_user_nickname(UserId, Role, TargetUserId, Nickname) ->
             with_rls_tx(Role, SelfUid, undefined, fun(Conn) ->
                 case string:trim(to_bin(Nickname)) of
                     <<>> ->
-                        {ok, _} = epgsql:equery(
+                        {ok, _} = db_equery(
                             Conn,
                             "DELETE FROM user_nicknames WHERE viewer_id = $1::uuid AND target_user_id = $2::uuid",
                             [SelfUid, TargetBin]
                         ),
                         {ok, <<>>};
                     CleanNick ->
-                        {ok, 1} = epgsql:equery(
+                        {ok, 1} = db_equery(
                             Conn,
                             "INSERT INTO user_nicknames (viewer_id, target_user_id, nickname_encrypted, updated_at) "
                             "VALUES ($1::uuid, $2::uuid, pgp_sym_encrypt($3, $4), NOW()) "
@@ -869,7 +881,7 @@ set_user_block(UserId, Role, TargetUserId, true) ->
             {error, cannot_block_self};
         false ->
             with_rls_tx(Role, SelfUid, undefined, fun(Conn) ->
-                {ok, _} = epgsql:equery(
+                {ok, _} = db_equery(
                     Conn,
                     "INSERT INTO user_blocks (blocker_id, blocked_id) VALUES ($1::uuid, $2::uuid) "
                     "ON CONFLICT (blocker_id, blocked_id) DO NOTHING",
@@ -882,7 +894,7 @@ set_user_block(UserId, Role, TargetUserId, false) ->
     SelfUid = to_bin(UserId),
     TargetBin = to_bin(TargetUserId),
     with_rls_tx(Role, SelfUid, undefined, fun(Conn) ->
-        {ok, _} = epgsql:equery(
+        {ok, _} = db_equery(
             Conn,
             "DELETE FROM user_blocks WHERE blocker_id = $1::uuid AND blocked_id = $2::uuid",
             [SelfUid, TargetBin]
@@ -893,7 +905,7 @@ set_user_block(UserId, Role, TargetUserId, false) ->
 list_blocked_users(UserId, Role) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        {ok, _, Rows} = epgsql:equery(
+        {ok, _, Rows} = db_equery(
             Conn,
             "SELECT u.id::text, "
             "COALESCE(NULLIF(pgp_sym_decrypt(u.display_name_encrypted, $2), ''), 'telefamuser'), "
@@ -931,7 +943,7 @@ submit_user_report(UserId, Role, TargetUserId, Category, Details) ->
         false ->
             EncKey = telefam_crypto:encryption_key(),
             with_rls_tx(Role, SelfUid, undefined, fun(Conn) ->
-                {ok, _, [{ReportId}]} = epgsql:equery(
+                {ok, _, [{ReportId}]} = db_equery(
                     Conn,
                     "INSERT INTO user_reports (reporter_id, reported_user_id, category, details_encrypted, status) "
                     "VALUES ($1::uuid, $2::uuid, $3, pgp_sym_encrypt($4, $5), 'submitted') RETURNING id::text",
@@ -947,7 +959,7 @@ update_privacy_settings(UserId, Role, ShowFollowers, ShowFollowing, ShowSubscrib
     FingScope = case ShowFollowing of true -> <<"anyone">>; false -> <<"nobody">> end,
     SubsScope = case ShowSubscribers of true -> <<"anyone">>; false -> <<"nobody">> end,
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        {ok, 1} = epgsql:equery(
+        {ok, 1} = db_equery(
             Conn,
             "UPDATE users SET "
             "privacy_show_followers = $2, "
@@ -972,7 +984,7 @@ update_all_settings(UserId, Role, S) ->
     ShowFollowing = (FingScope =/= <<"nobody">>),
     ShowSubscribers = (SubsScope =/= <<"nobody">>),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        {ok, 1} = epgsql:equery(
+        {ok, 1} = db_equery(
             Conn,
             "UPDATE users SET "
             "private_account = $2, "
@@ -1037,7 +1049,7 @@ export_user_data(UserId, Role) ->
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
         case read_profile_in_conn(Conn, UserId, EncKey) of
             {ok, Profile} ->
-                {ok, _, DeviceRows} = epgsql:equery(
+                {ok, _, DeviceRows} = db_equery(
                     Conn,
                     "SELECT platform, app_version, is_trusted, EXTRACT(EPOCH FROM first_seen_at)::bigint, "
                     "EXTRACT(EPOCH FROM last_seen_at)::bigint "
@@ -1051,7 +1063,7 @@ export_user_data(UserId, Role) ->
                     first_seen_epoch => FirstSeen,
                     last_seen_epoch => LastSeen
                 } || {Plat, AppVer, Trusted, FirstSeen, LastSeen} <- DeviceRows],
-                {ok, _, TicketRows} = epgsql:equery(
+                {ok, _, TicketRows} = db_equery(
                     Conn,
                     "SELECT id::text, kind, category, pgp_sym_decrypt(subject_encrypted, $2), "
                     "pgp_sym_decrypt(details_encrypted, $2), status, EXTRACT(EPOCH FROM created_at)::bigint "
@@ -1067,7 +1079,7 @@ export_user_data(UserId, Role) ->
                     status => Status,
                     created_at_epoch => CreatedAt
                 } || {Tid, Kind, Cat, Subj, Det, Status, CreatedAt} <- TicketRows],
-                {ok, _, BlockRows} = epgsql:equery(
+                {ok, _, BlockRows} = db_equery(
                     Conn,
                     "SELECT u.id::text, COALESCE(u.username, ''), EXTRACT(EPOCH FROM b.created_at)::bigint "
                     "FROM user_blocks b JOIN users u ON u.id = b.blocked_id "
@@ -1094,7 +1106,7 @@ export_user_data(UserId, Role) ->
 get_auth_method_and_phone(UserId, Role) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT auth_method, COALESCE(pgp_sym_decrypt(phone_encrypted, $2), ''), phone_hmac "
             "FROM users WHERE id = $1::uuid AND is_active = TRUE AND deleted_requested_at IS NULL",
@@ -1109,7 +1121,7 @@ get_auth_method_and_phone(UserId, Role) ->
 
 verify_account_ownership_for_delete(UserId, DeviceHash, ProofMap, _Role) ->
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT auth_method, phone_hmac, COALESCE(pgp_sym_decrypt(phone_encrypted, $2), ''), google_sub_hmac, apple_sub_hmac "
             "FROM users WHERE id = $1::uuid AND is_active = TRUE AND deleted_requested_at IS NULL",
@@ -1162,7 +1174,7 @@ verify_ownership_method(<<"apple">>, _P, _PP, _G, AppleSubHmac, _DeviceHash, Pro
 schedule_account_deletion(UserId, Role, Reason) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        {ok, _, [{PurgeIso, PurgeEpoch}]} = epgsql:equery(
+        {ok, _, [{PurgeIso, PurgeEpoch}]} = db_equery(
             Conn,
             "UPDATE users SET "
             "deleted_requested_at = NOW(), "
@@ -1178,13 +1190,13 @@ schedule_account_deletion(UserId, Role, Reason) ->
     end),
     %% Revoke every active session & device binding under system_auth
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        _ = epgsql:equery(
+        _ = db_equery(
             Conn,
             "UPDATE user_sessions SET revoked_at = NOW(), revocation_reason = 'account_deleted' "
             "WHERE user_id = $1::uuid AND revoked_at IS NULL",
             [UserId]
         ),
-        _ = epgsql:equery(
+        _ = db_equery(
             Conn,
             "UPDATE user_devices SET revoked_at = NOW() "
             "WHERE user_id = $1::uuid AND revoked_at IS NULL",
@@ -1195,14 +1207,14 @@ schedule_account_deletion(UserId, Role, Reason) ->
 
 purge_expired_accounts() ->
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        {ok, _, MediaRows} = epgsql:equery(
+        {ok, _, MediaRows} = db_equery(
             Conn,
             "SELECT m.storage_filename FROM user_media m "
             "JOIN users u ON u.id = m.user_id "
             "WHERE u.deleted_requested_at IS NOT NULL AND u.scheduled_purge_at IS NOT NULL AND u.scheduled_purge_at <= NOW()",
             []
         ),
-        {ok, _, PurgedRows} = epgsql:equery(
+        {ok, _, PurgedRows} = db_equery(
             Conn,
             "SELECT purged_user_id FROM tf_purge_expired_deleted_accounts()",
             []
@@ -1215,7 +1227,7 @@ purge_expired_accounts() ->
 create_support_ticket(UserId, Role, Kind, Category, Subject, Details) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        {ok, _, [{TicketId, CreatedEpoch}]} = epgsql:equery(
+        {ok, _, [{TicketId, CreatedEpoch}]} = db_equery(
             Conn,
             "INSERT INTO support_tickets (user_id, kind, category, subject_encrypted, details_encrypted, status) "
             "VALUES ($1::uuid, $2, $3, pgp_sym_encrypt($4, $6), pgp_sym_encrypt($5, $6), 'open') "
@@ -1236,7 +1248,7 @@ create_support_ticket(UserId, Role, Kind, Category, Subject, Details) ->
 list_support_tickets(UserId, Role) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        {ok, _, Rows} = epgsql:equery(
+        {ok, _, Rows} = db_equery(
             Conn,
             "SELECT id::text, kind, category, pgp_sym_decrypt(subject_encrypted, $2), "
             "pgp_sym_decrypt(details_encrypted, $2), status, EXTRACT(EPOCH FROM created_at)::bigint "
@@ -1258,7 +1270,7 @@ list_support_tickets(UserId, Role) ->
 get_web_profile_preview(Username) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT display_name, username, bio FROM tf_get_web_profile_preview($1, $2)",
             [Username, EncKey]
@@ -1278,7 +1290,7 @@ log_audit(EventType, UserId, DeviceHash, IpHmac, PhoneHmac, Endpoint, {StatusCod
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
         UidParam = case UserId of undefined -> null; U -> U end,
         PhParam = case PhoneHmac of undefined -> null; P -> P end,
-        {ok, 1} = epgsql:equery(
+        {ok, 1} = db_equery(
             Conn,
             "INSERT INTO auth_audit_logs (event_type, user_id, device_id_hash, ip_hmac, phone_hmac, endpoint, http_status, outcome) "
             "VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8)",
@@ -1303,7 +1315,7 @@ register_uploaded_media_asset(UserId, Role, Kind, Meta, IdempotencyKey) ->
         TrimEnd = maps:get(trim_end_ms, Meta, 0),
 
         %% Check if exact original SHA-256 already exists (for match telemetry, NOT rejecting reupload)
-        MatchedId = case epgsql:equery(
+        MatchedId = case db_equery(
             Conn,
             "SELECT id::text FROM media_assets WHERE original_sha256 = $1 ORDER BY created_at ASC LIMIT 1",
             [OrigSha]
@@ -1312,7 +1324,7 @@ register_uploaded_media_asset(UserId, Role, Kind, Meta, IdempotencyKey) ->
             _ -> null
         end,
 
-        {ok, _, [{AssetId}]} = epgsql:equery(
+        {ok, _, [{AssetId}]} = db_equery(
             Conn,
             "INSERT INTO media_assets (owner_user_id, media_kind, storage_filename, mime_type, canonical_ext, "
             "original_sha256, byte_size, reused_from_asset_id, processing_status) "
@@ -1323,7 +1335,7 @@ register_uploaded_media_asset(UserId, Role, Kind, Meta, IdempotencyKey) ->
 
         case (Kind =:= <<"image">> orelse Kind =:= <<"video">>) of
             true ->
-                _ = epgsql:equery(
+                _ = db_equery(
                     Conn,
                     "INSERT INTO media_processing_jobs (asset_id, user_id, idempotency_key, job_kind, input_path, declared_ext, trim_start_ms, trim_end_ms, status) "
                     "VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, 'queued') "
@@ -1331,7 +1343,7 @@ register_uploaded_media_asset(UserId, Role, Kind, Meta, IdempotencyKey) ->
                     [AssetId, UserId, IdempotencyKey, Kind, InputPath, Ext, TrimStart, TrimEnd]
                 );
             false ->
-                _ = epgsql:equery(
+                _ = db_equery(
                     Conn,
                     "UPDATE media_assets SET processing_status = 'ready' WHERE id = $1::uuid",
                     [AssetId]
@@ -1375,7 +1387,7 @@ create_post(UserId, Role, CleanPost, Attachments) ->
             false -> 100
         end,
 
-        {ok, _, [{PostId}]} = epgsql:equery(
+        {ok, _, [{PostId}]} = db_equery(
             Conn,
             "INSERT INTO posts (author_id, text_encrypted, description_encrypted, hashtags, audience, "
             "font_id, font_size_sp, text_color_hex, is_bold, is_italic, is_underline, background_id, "
@@ -1399,19 +1411,19 @@ create_post(UserId, Role, CleanPost, Attachments) ->
             Caption = maps:get(caption, Att, <<>>),
             SelectedThumbIdx = maps:get(selected_thumb_index, Att, 0),
 
-            {ok, _} = epgsql:equery(
+            {ok, _} = db_equery(
                 Conn,
                 "INSERT INTO post_media (post_id, asset_id, thumbnail_asset_id, position_index, caption_encrypted) "
                 "VALUES ($1::uuid, $2::uuid, $3::uuid, $4, pgp_sym_encrypt($5, $6))",
                 [PostId, AssetId, ThumbAssetId, Idx, Caption, EncKey]
             ),
-            _ = epgsql:equery(
+            _ = db_equery(
                 Conn,
                 "INSERT INTO asset_references (target_kind, target_id, holder_kind, holder_id) "
                 "VALUES ('media_asset', $1::uuid, 'post', $2::uuid) ON CONFLICT DO NOTHING",
                 [AssetId, PostId]
             ),
-            _ = epgsql:equery(
+            _ = db_equery(
                 Conn,
                 "UPDATE media_processing_jobs "
                 "SET post_id = $1::uuid, trim_start_ms = $3, trim_end_ms = $4, "
@@ -1426,14 +1438,14 @@ create_post(UserId, Role, CleanPost, Attachments) ->
         FinalStage = case HasAttachments of
             false -> <<"posted">>;
             true ->
-                case epgsql:equery(
+                case db_equery(
                     Conn,
                     "SELECT COUNT(*) FROM post_media pm JOIN media_assets ma ON ma.id = pm.asset_id "
                     "WHERE pm.post_id = $1::uuid AND ma.processing_status <> 'ready'",
                     [PostId]
                 ) of
                     {ok, _, [{0}]} ->
-                        _ = epgsql:equery(Conn, "UPDATE posts SET publish_stage = 'posted', progress_pct = 100 WHERE id = $1::uuid", [PostId]),
+                        _ = db_equery(Conn, "UPDATE posts SET publish_stage = 'posted', progress_pct = 100 WHERE id = $1::uuid", [PostId]),
                         <<"posted">>;
                     _ ->
                         <<"processing">>
@@ -1452,7 +1464,7 @@ create_post(UserId, Role, CleanPost, Attachments) ->
 
 get_post_status(UserId, Role, PostId) ->
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT p.id::text, p.publish_stage, p.progress_pct, p.failure_code, "
             "COALESCE((SELECT COUNT(*) FROM post_media pm WHERE pm.post_id = p.id), 0) AS media_count, "
@@ -1480,7 +1492,7 @@ get_post_status(UserId, Role, PostId) ->
 
 claim_next_media_job() ->
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "UPDATE media_processing_jobs "
             "SET status = 'processing', attempts = attempts + 1, locked_until = NOW() + INTERVAL '3 minutes', updated_at = NOW() "
@@ -1513,7 +1525,7 @@ claim_next_media_job() ->
 
 mark_media_job_retry(JobId, PostId, ErrReason) ->
     with_rls_tx(<<"system_auth">>, undefined, undefined, fun(Conn) ->
-        {ok, _, [{StatusOut}]} = epgsql:equery(
+        {ok, _, [{StatusOut}]} = db_equery(
             Conn,
             "UPDATE media_processing_jobs "
             "SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END, "
@@ -1524,7 +1536,7 @@ mark_media_job_retry(JobId, PostId, ErrReason) ->
         case {to_bin(StatusOut), PostId} of
             {<<"failed">>, <<>>} -> ok;
             {<<"failed">>, Pid} ->
-                _ = epgsql:equery(
+                _ = db_equery(
                     Conn,
                     "UPDATE posts SET publish_stage = 'failed', failure_code = $2, updated_at = NOW() WHERE id = $1::uuid",
                     [Pid, ErrReason]
@@ -1546,7 +1558,7 @@ complete_media_job_image(JobId, AssetId, ResMap) ->
         RelName = list_to_binary(binary_to_list(AssetId) ++ "/" ++ OutFile),
 
         %% Search image_fingerprints for exact or perceptual match (store without rejecting reupload!)
-        {MatchedId, SimPct} = case epgsql:equery(
+        {MatchedId, SimPct} = case db_equery(
             Conn,
             "SELECT asset_id::text, CASE WHEN sha256_hex = $1 THEN 100 WHEN phash64_hex = $2 THEN 96 ELSE 90 END "
             "FROM image_fingerprints WHERE asset_id <> $4::uuid AND (sha256_hex = $1 OR phash64_hex = $2 OR dhash64_hex = $3) "
@@ -1557,7 +1569,7 @@ complete_media_job_image(JobId, AssetId, ResMap) ->
             _ -> {null, 100}
         end,
 
-        _ = epgsql:equery(
+        _ = db_equery(
             Conn,
             "INSERT INTO image_fingerprints (asset_id, sha256_hex, dhash64_hex, phash64_hex, matched_asset_id, similarity_pct) "
             "VALUES ($1::uuid, $2, $3, $4, $5::uuid, $6) "
@@ -1566,14 +1578,14 @@ complete_media_job_image(JobId, AssetId, ResMap) ->
             [AssetId, ProcSha, DHash, PHash, MatchedId, SimPct]
         ),
 
-        _ = epgsql:equery(
+        _ = db_equery(
             Conn,
             "UPDATE media_assets SET storage_filename = $2, processed_sha256 = $3, width = $4, height = $5, "
             "byte_size = $6, processing_status = 'ready' WHERE id = $1::uuid",
             [AssetId, RelName, ProcSha, Width, Height, Bytes]
         ),
 
-        _ = epgsql:equery(
+        _ = db_equery(
             Conn,
             "UPDATE media_processing_jobs SET status = 'completed', updated_at = NOW() WHERE id = $1::uuid",
             [JobId]
@@ -1602,7 +1614,7 @@ complete_media_job_video(JobId, AssetId, ResMap) ->
                 AudioBytes = maps:get(<<"audio_byte_size">>, ResMap, 0),
                 AudioBase = filename:basename(binary_to_list(maps:get(<<"audio_stream_file">>, ResMap, <<"audio_stream.m4a">>))),
                 RelAudio = list_to_binary(binary_to_list(AssetId) ++ "/" ++ AudioBase),
-                ReuseOrNewAudioId = case epgsql:equery(
+                ReuseOrNewAudioId = case db_equery(
                     Conn,
                     "SELECT id::text FROM audio_assets WHERE audio_sha256 = $1 OR acoustic_fp64 = $2 LIMIT 1",
                     [AudioSha, AudioFp]
@@ -1610,7 +1622,7 @@ complete_media_job_video(JobId, AssetId, ResMap) ->
                     {ok, _, [{ExistingAudioId}]} ->
                         ExistingAudioId;
                     _ ->
-                        {ok, _, [{NewAudioId}]} = epgsql:equery(
+                        {ok, _, [{NewAudioId}]} = db_equery(
                             Conn,
                             "INSERT INTO audio_assets (audio_sha256, acoustic_fp64, storage_filename, mime_type, codec_name, duration_ms, byte_size) "
                             "VALUES ($1, $2, $3, 'audio/mp4', 'aac', $4, $5) "
@@ -1620,7 +1632,7 @@ complete_media_job_video(JobId, AssetId, ResMap) ->
                         ),
                         NewAudioId
                 end,
-                _ = epgsql:equery(
+                _ = db_equery(
                     Conn,
                     "INSERT INTO asset_references (target_kind, target_id, holder_kind, holder_id) "
                     "VALUES ('audio_asset', $1::uuid, 'media_asset', $2::uuid) ON CONFLICT DO NOTHING",
@@ -1642,7 +1654,7 @@ complete_media_job_video(JobId, AssetId, ResMap) ->
             HlsFile = filename:basename(binary_to_list(maps:get(<<"hls_playlist">>, Var, <<>>))),
             RelVar = list_to_binary(binary_to_list(AssetId) ++ "/" ++ VFile),
             RelHls = list_to_binary(binary_to_list(AssetId) ++ "/" ++ HlsFile),
-            _ = epgsql:equery(
+            _ = db_equery(
                 Conn,
                 "INSERT INTO media_variants (asset_id, quality_label, storage_filename, hls_playlist_filename, width, height, byte_size, verified) "
                 "VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, TRUE) "
@@ -1659,7 +1671,7 @@ complete_media_job_video(JobId, AssetId, ResMap) ->
             FSha = maps:get(<<"sha256">>, Frame, <<>>),
             FDHash = maps:get(<<"dhash64">>, Frame, <<>>),
             FPHash = maps:get(<<"phash64">>, Frame, <<>>),
-            MatchedFrameAsset = case epgsql:equery(
+            MatchedFrameAsset = case db_equery(
                 Conn,
                 "SELECT asset_id::text FROM video_frame_fingerprints "
                 "WHERE asset_id <> $1::uuid AND (frame_sha256 = $2 OR phash64_hex = $3) LIMIT 1",
@@ -1668,7 +1680,7 @@ complete_media_job_video(JobId, AssetId, ResMap) ->
                 {ok, _, [{MatchAid}]} -> MatchAid;
                 _ -> null
             end,
-            _ = epgsql:equery(
+            _ = db_equery(
                 Conn,
                 "INSERT INTO video_frame_fingerprints (asset_id, frame_index, timestamp_ms, frame_sha256, dhash64_hex, phash64_hex, matched_asset_id) "
                 "VALUES ($1::uuid, $2, $3, $4, $5, $6, $7::uuid)",
@@ -1682,7 +1694,7 @@ complete_media_job_video(JobId, AssetId, ResMap) ->
                 SubFile = binary_to_list(maps:get(<<"subtitles_file">>, ResMap, <<>>)),
                 case file:read_file(SubFile) of
                     {ok, VttBin} ->
-                        _ = epgsql:equery(
+                        _ = db_equery(
                             Conn,
                             "INSERT INTO media_transcripts (asset_id, audio_asset_id, language_code, source_type, vtt_content_encrypted) "
                             "VALUES ($1::uuid, $2::uuid, 'en', 'embedded', pgp_sym_encrypt($3, $4)) "
@@ -1692,7 +1704,7 @@ complete_media_job_video(JobId, AssetId, ResMap) ->
                     _ -> ok
                 end;
             false when AudioAssetId =/= null ->
-                _ = epgsql:equery(
+                _ = db_equery(
                     Conn,
                     "INSERT INTO media_transcripts (asset_id, audio_asset_id, language_code, source_type, vtt_content_encrypted, scene_descriptions_json) "
                     "SELECT $1::uuid, $2::uuid, mt.language_code, 'reused_audio', mt.vtt_content_encrypted, mt.scene_descriptions_json "
@@ -1703,7 +1715,7 @@ complete_media_job_video(JobId, AssetId, ResMap) ->
             _ -> ok
         end,
 
-        _ = epgsql:equery(
+        _ = db_equery(
             Conn,
             "UPDATE media_assets SET storage_filename = $2, codec_name = $3, width = $4, height = $5, "
             "duration_ms = $6, audio_asset_id = $7::uuid, hls_master_filename = $8, dash_mpd_filename = $9, "
@@ -1711,7 +1723,7 @@ complete_media_job_video(JobId, AssetId, ResMap) ->
             [AssetId, RelVideo, Codec, Width, Height, DurationMs, AudioAssetId, HlsMaster, DashMpd]
         ),
 
-        _ = epgsql:equery(
+        _ = db_equery(
             Conn,
             "UPDATE media_processing_jobs SET status = 'completed', updated_at = NOW() WHERE id = $1::uuid",
             [JobId]
@@ -1721,13 +1733,13 @@ complete_media_job_video(JobId, AssetId, ResMap) ->
     end).
 
 sync_parent_posts_progress(Conn, AssetId) ->
-    {ok, _, PostRows} = epgsql:equery(
+    {ok, _, PostRows} = db_equery(
         Conn,
         "SELECT DISTINCT post_id::text FROM post_media WHERE asset_id = $1::uuid",
         [AssetId]
     ),
     lists:foreach(fun({Pid}) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT COUNT(*), SUM(CASE WHEN ma.processing_status = 'ready' THEN 1 ELSE 0 END) "
             "FROM post_media pm JOIN media_assets ma ON ma.id = pm.asset_id "
@@ -1735,14 +1747,14 @@ sync_parent_posts_progress(Conn, AssetId) ->
             [Pid]
         ) of
             {ok, _, [{Total, Ready}]} when Total > 0, Ready >= Total ->
-                _ = epgsql:equery(
+                _ = db_equery(
                     Conn,
                     "UPDATE posts SET publish_stage = 'posted', progress_pct = 100, updated_at = NOW() WHERE id = $1::uuid",
                     [Pid]
                 );
             {ok, _, [{Total, Ready}]} when Total > 0 ->
                 Pct = 40 + trunc((Ready * 55) / Total),
-                _ = epgsql:equery(
+                _ = db_equery(
                     Conn,
                     "UPDATE posts SET publish_stage = 'processing', progress_pct = $2, updated_at = NOW() WHERE id = $1::uuid",
                     [Pid, Pct]
@@ -1753,7 +1765,7 @@ sync_parent_posts_progress(Conn, AssetId) ->
 
 get_media_asset_for_recombine(UserId, Role, AssetId) ->
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT ma.storage_filename, COALESCE(aa.storage_filename, '') "
             "FROM media_assets ma LEFT JOIN audio_assets aa ON aa.id = ma.audio_asset_id "
@@ -1769,7 +1781,7 @@ get_media_asset_for_recombine(UserId, Role, AssetId) ->
 
 save_recombined_video(UserId, Role, AssetId, RecombinedRelPath) ->
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        _ = epgsql:equery(
+        _ = db_equery(
             Conn,
             "INSERT INTO media_variants (asset_id, quality_label, storage_filename, verified) "
             "VALUES ($1::uuid, 'original', $2, TRUE) "
@@ -1782,7 +1794,7 @@ save_recombined_video(UserId, Role, AssetId, RecombinedRelPath) ->
 get_asset_subtitles(UserId, Role, AssetId) ->
     EncKey = telefam_crypto:encryption_key(),
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
-        case epgsql:equery(
+        case db_equery(
             Conn,
             "SELECT language_code, source_type, pgp_sym_decrypt(vtt_content_encrypted, $2) "
             "FROM media_transcripts WHERE asset_id = $1::uuid ORDER BY created_at ASC LIMIT 5",
@@ -1804,7 +1816,7 @@ search_fingerprints(UserId, Role, QueryHex, Kind) ->
     with_rls_tx(Role, UserId, undefined, fun(Conn) ->
         case Kind of
             <<"audio">> ->
-                {ok, _, Rows} = epgsql:equery(
+                {ok, _, Rows} = db_equery(
                     Conn,
                     "SELECT id::text, audio_sha256, acoustic_fp64, duration_ms FROM audio_assets "
                     "WHERE audio_sha256 = $1 OR acoustic_fp64 = $1 LIMIT 20",
@@ -1812,7 +1824,7 @@ search_fingerprints(UserId, Role, QueryHex, Kind) ->
                 ),
                 {ok, [#{asset_id => to_bin(Id), sha256 => to_bin(S), fp64 => to_bin(F), duration_ms => D} || {Id, S, F, D} <- Rows]};
             <<"video_frame">> ->
-                {ok, _, Rows} = epgsql:equery(
+                {ok, _, Rows} = db_equery(
                     Conn,
                     "SELECT asset_id::text, frame_index, timestamp_ms, phash64_hex, dhash64_hex FROM video_frame_fingerprints "
                     "WHERE frame_sha256 = $1 OR phash64_hex = $1 OR dhash64_hex = $1 LIMIT 30",
@@ -1820,7 +1832,7 @@ search_fingerprints(UserId, Role, QueryHex, Kind) ->
                 ),
                 {ok, [#{asset_id => to_bin(Id), frame_index => Fi, timestamp_ms => Ts, phash64 => to_bin(P), dhash64 => to_bin(D)} || {Id, Fi, Ts, P, D} <- Rows]};
             _ ->
-                {ok, _, Rows} = epgsql:equery(
+                {ok, _, Rows} = db_equery(
                     Conn,
                     "SELECT asset_id::text, sha256_hex, phash64_hex, dhash64_hex, COALESCE(matched_asset_id::text, ''), similarity_pct "
                     "FROM image_fingerprints WHERE sha256_hex = $1 OR phash64_hex = $1 OR dhash64_hex = $1 LIMIT 30",

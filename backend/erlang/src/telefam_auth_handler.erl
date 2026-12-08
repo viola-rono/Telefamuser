@@ -222,6 +222,7 @@ log_google_verification_failure(google, Reason) ->
     SafeCategory = case Reason of
         malformed_id_token -> malformed_id_token;
         invalid_signature -> invalid_signature;
+        jwks_unavailable -> jwks_unavailable;
         unknown_signing_key -> unknown_signing_key;
         invalid_issuer -> invalid_issuer;
         invalid_audience -> invalid_audience;

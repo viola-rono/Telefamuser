@@ -34,16 +34,21 @@ verify_oidc_jwt(Provider, JwksUrl, TokenBin, AllowedIssuers, ExpectedAud, Expect
         {_HeaderModules, HeaderFields} = jose_jws:to_map(jose_jwt:peek_protected(TokenBin)),
         #{<<"kid">> := Kid} = HeaderFields,
         Keys = fetch_jwks(Provider, JwksUrl),
-        case find_key(Keys, Kid) of
-            {ok, Jwk} ->
-                case jose_jwt:verify_strict(Jwk, [<<"RS256">>], TokenBin) of
-                    {true, {jose_jwt, Claims}, _Jws} ->
-                        validate_claims(Claims, AllowedIssuers, ExpectedAud, ExpectedNonce);
-                    _ ->
-                        {error, invalid_signature}
-                end;
-            error ->
-                {error, unknown_signing_key}
+        case Keys of
+            [] ->
+                {error, jwks_unavailable};
+            _ ->
+                case find_key(Keys, Kid) of
+                    {ok, Jwk} ->
+                        case jose_jwt:verify_strict(Jwk, [<<"RS256">>], TokenBin) of
+                            {true, {jose_jwt, Claims}, _Jws} ->
+                                validate_claims(Claims, AllowedIssuers, ExpectedAud, ExpectedNonce);
+                            _ ->
+                                {error, invalid_signature}
+                        end;
+                    error ->
+                        {error, unknown_signing_key}
+                end
         end
     catch
         _:_ -> {error, malformed_id_token}

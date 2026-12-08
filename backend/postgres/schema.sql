@@ -725,8 +725,8 @@ BEGIN
     RETURN QUERY
     WITH viewer_signals AS (
         SELECT signal_type, signal_hmac, weight
-        FROM user_contact_signals
-        WHERE user_id = p_viewer_id
+        FROM user_contact_signals cs
+        WHERE cs.user_id = p_viewer_id
     ),
     viewer_following AS (
         SELECT followee_id FROM user_follows WHERE follower_id = p_viewer_id
@@ -1198,8 +1198,8 @@ BEGIN
     RETURN QUERY
     WITH viewer_signals AS (
         SELECT signal_type, signal_hmac, weight
-        FROM user_contact_signals
-        WHERE user_id = p_viewer_id
+        FROM user_contact_signals cs
+        WHERE cs.user_id = p_viewer_id
     ),
     viewer_following AS (
         SELECT followee_id FROM user_follows WHERE follower_id = p_viewer_id

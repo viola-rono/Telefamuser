@@ -65,11 +65,16 @@ connect(Args) ->
     Db = proplists:get_value(database, Args, "telefam"),
     User = proplists:get_value(username, Args, "telefam_app"),
     Pass = env_or_default("PG_PASSWORD", ""),
+    TcpOpts = case env_or_default("PG_IP_FAMILY", "inet") of
+        "inet6" -> [inet6];
+        _ -> []
+    end,
     epgsql:connect(#{
         host => Host,
         port => Port,
         username => User,
         password => Pass,
         database => Db,
+        tcp_opts => TcpOpts,
         timeout => 5000
     }).

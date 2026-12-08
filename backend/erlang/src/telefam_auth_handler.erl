@@ -84,7 +84,7 @@ dispatch_verified(otp_verify, Req0, DeviceHash, _DeviceHashHex, IpHmac, _IpHmacH
                             {ok, Access, Refresh, ExpiresIn} = telefam_db:create_device_bound_session(UserId, Role, DeviceHash, Platform),
                             Profile = case telefam_db:get_user_profile(UserId, Role) of
                                 {ok, P} -> P;
-                                _ -> #{user_id => list_to_binary(UserId), role => Role}
+                                _ -> #{user_id => id_to_binary(UserId), role => Role}
                             end,
                             case WasRecovered of
                                 true -> telefam_db:log_audit(<<"account_recovered">>, UserId, DeviceHash, IpHmac, PhoneHmac, <<"/api/v1/auth/otp/verify">>, {200, <<"success">>});
@@ -122,7 +122,7 @@ dispatch_verified(refresh, Req0, DeviceHash, _DeviceHashHex, IpHmac, _IpHmacHex,
                 {ok, Access, NewRefresh, ExpiresIn, UserId, Role} ->
                     Profile = case telefam_db:get_user_profile(UserId, Role) of
                         {ok, P} -> P;
-                        _ -> #{user_id => list_to_binary(UserId), role => Role}
+                        _ -> #{user_id => id_to_binary(UserId), role => Role}
                     end,
                     telefam_db:log_audit(<<"session_refresh">>, UserId, DeviceHash, IpHmac, undefined, <<"/api/v1/auth/session/refresh">>, {200, <<"success">>}),
                     reply_json(Req1, 200, maps:merge(Profile, #{
@@ -162,7 +162,7 @@ dispatch_verified(me, Req0, DeviceHash, _DeviceHashHex, IpHmac, _IpHmacHex, _Pla
                         true ->
                             Profile = case telefam_db:get_user_profile(UserId, Role) of
                                 {ok, P} -> P;
-                                _ -> #{user_id => list_to_binary(UserId), role => Role}
+                                _ -> #{user_id => id_to_binary(UserId), role => Role}
                             end,
                             telefam_db:log_audit(<<"profile_read">>, UserId, DeviceHash, IpHmac, undefined, <<"/api/v1/auth/me">>, {200, <<"success">>}),
                             reply_json(Req0, 200, Profile, State);
@@ -217,7 +217,7 @@ complete_oidc_login(Provider, Endpoint, Req, DeviceHash, IpHmac, Platform, State
         {ok, Access, Refresh, ExpiresIn} ->
             Profile = case telefam_db:get_user_profile(UserId, Role) of
                 {ok, P} -> P;
-                _ -> #{user_id => list_to_binary(UserId), role => Role}
+                _ -> #{user_id => id_to_binary(UserId), role => Role}
             end,
             case WasRecovered of
                 true -> telefam_db:log_audit(<<"account_recovered">>, UserId, DeviceHash, IpHmac, undefined, Endpoint, {200, <<"success">>});
@@ -293,6 +293,10 @@ format_ip({{A, B, C, D}, _Port}) ->
     list_to_binary(io_lib:format("~B.~B.~B.~B", [A, B, C, D]));
 format_ip({Addr, _Port}) ->
     list_to_binary(inet:ntoa(Addr)).
+
+id_to_binary(Value) when is_binary(Value) -> Value;
+id_to_binary(Value) when is_list(Value) -> list_to_binary(Value);
+id_to_binary(_) -> <<>>.
 
 reply_json(Req0, Status, Map, State) ->
     Headers = #{

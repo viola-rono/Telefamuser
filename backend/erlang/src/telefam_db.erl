@@ -380,17 +380,17 @@ read_profile_in_conn(Conn, UserId, EncKey) ->
                 [UserId]
             ),
             Covers = [#{
-                id => list_to_binary(Cid),
-                url => <<"/api/v1/media/", (list_to_binary(Cid))/binary>>,
+                id => to_bin(Cid),
+                url => <<"/api/v1/media/", (to_bin(Cid))/binary>>,
                 fingerprint_sha256 => Fp
             } || {Cid, Fp} <- CoverRows],
             AvatarUrl = case AvatarId of
                 <<>> -> <<>>;
                 "" -> <<>>;
-                Aid -> <<"/api/v1/media/", (list_to_binary(Aid))/binary>>
+                Aid -> <<"/api/v1/media/", (to_bin(Aid))/binary>>
             end,
             {ok, #{
-                user_id => list_to_binary(Uid),
+                user_id => to_bin(Uid),
                 role => UserRole,
                 auth_method => AuthMethod,
                 phone => Phone,
@@ -532,7 +532,7 @@ save_user_media(UserId, Role, Kind, #{
                 );
             _ -> ok
         end,
-        {ok, list_to_binary(NewId), OldFiles}
+        {ok, to_bin(NewId), OldFiles}
     end).
 
 delete_cover_media(UserId, Role, MediaId) ->
@@ -762,8 +762,8 @@ get_public_profile(UserId, Role, TargetLookup) ->
                     [to_bin(TargetUid)]
                 ),
                 Covers = [#{
-                    id => list_to_binary(Cid),
-                    url => <<"/api/v1/media/", (list_to_binary(Cid))/binary>>,
+                    id => to_bin(Cid),
+                    url => <<"/api/v1/media/", (to_bin(Cid))/binary>>,
                     fingerprint_sha256 => Fp
                 } || {Cid, Fp} <- CoverRows],
                 AvatarUrl = case to_bin(AvatarMediaId) of

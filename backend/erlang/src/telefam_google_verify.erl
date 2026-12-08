@@ -31,7 +31,8 @@ env_bin(Key, Default) ->
 
 verify_oidc_jwt(Provider, JwksUrl, TokenBin, AllowedIssuers, ExpectedAud, ExpectedNonce) ->
     try
-        #{<<"kid">> := Kid} = jose_jwt:peek_protected(TokenBin),
+        {_HeaderModules, HeaderFields} = jose_jws:to_map(jose_jwt:peek_protected(TokenBin)),
+        #{<<"kid">> := Kid} = HeaderFields,
         Keys = fetch_jwks(Provider, JwksUrl),
         case find_key(Keys, Kid) of
             {ok, Jwk} ->

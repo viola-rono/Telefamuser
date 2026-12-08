@@ -1,0 +1,6 @@
+{
+  "name": "Telefam",
+  "description": "Telefam developer community app with phone OTP and Google Sign-In.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

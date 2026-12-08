@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="telefam_bg">#070709</color>
+    <color name="telefam_red">#E5181C</color>
+    <color name="telefam_white">#FFFFFFFF</color>
+</resources>

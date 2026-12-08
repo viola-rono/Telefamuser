@@ -1,0 +1,19 @@
+{application, telefam_auth, [
+    {description, "Telefam high-concurrency secure authentication server"},
+    {vsn, "1.0.0"},
+    {registered, [telefam_sup]},
+    {mod, {telefam_app, []}},
+    {applications, [
+        kernel,
+        stdlib,
+        crypto,
+        ssl,
+        inets,
+        cowboy,
+        epgsql,
+        poolboy,
+        jsx,
+        jose
+    ]},
+    {env, []}
+]}.

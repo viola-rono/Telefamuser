@@ -1,0 +1,49 @@
+name: Telefam
+options:
+  bundleIdPrefix: com.developersforrum.company
+settings:
+  base:
+    SWIFT_OBJC_BRIDGING_HEADER: TelefamShared/Bridge/Telefam-Bridging-Header.h
+    CLANG_CXX_LANGUAGE_STANDARD: c++17
+    CLANG_CXX_LIBRARY: libc++
+targets:
+  TelefamIOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - TelefamApp
+      - TelefamShared
+      - ../shared/cpp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.developersforrum.company.app
+        TARGETED_DEVICE_FAMILY: "1,2"
+    entitlements:
+      path: TelefamApp/TelefamIOS.entitlements
+      properties:
+        com.apple.developer.associated-domains:
+          - applinks:telefam.dev
+    info:
+      path: TelefamApp/Info.plist
+      properties:
+        UIBackgroundModes:
+          - fetch
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.developersforrum.company.app.profileSync
+        CFBundleDisplayName: Telefam
+        CFBundleURLTypes:
+          - CFBundleURLName: com.developersforrum.company.app
+            CFBundleURLSchemes:
+              - telefam
+  TelefamWatchOS:
+    type: application
+    platform: watchOS
+    deploymentTarget: "9.0"
+    sources:
+      - TelefamWatchApp
+      - TelefamShared
+      - ../shared/cpp
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.developersforrum.company.app.watchkitapp

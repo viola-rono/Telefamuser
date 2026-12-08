@@ -22,6 +22,7 @@ verify_device_and_auth(Action, Req0, IpHmac, State) ->
     NonceHeader = cowboy_req:header(<<"x-telefam-nonce">>, Req0, <<>>),
     case {byte_size(DeviceId) >= 12, telefam_crypto:verify_and_record_nonce(TsHeader, NonceHeader), extract_bearer(Req0)} of
         {false, _, _} ->
+            log_media_upload_failure(Action, invalid_device_binding),
             reply_json(Req0, 400, #{error => <<"invalid_device_binding">>}, State);
         {true, {error, _}, _} ->
             reply_json(Req0, 401, #{error => <<"invalid_request_window">>}, State);
@@ -90,6 +91,7 @@ dispatch(media_upload, Req0, UserId, Role, DeviceHash, IpHmac, State) ->
             reply_json(Req1, 413, #{error => <<"file_too_large">>}, State);
         {error, _, Req1} ->
             _ = file:delete(RawPath),
+            logger:warning("media_upload_failed category=stream_read_failed"),
             reply_json(Req1, 400, #{error => <<"upload_failed">>}, State)
     end;
 
@@ -387,6 +389,11 @@ extract_bearer(Req) ->
         <<"Bearer ", Token/binary>> when byte_size(Token) >= 16 -> {ok, Token};
         _ -> error
     end.
+
+log_media_upload_failure(media_upload, invalid_device_binding) ->
+    logger:warning("media_upload_failed category=invalid_device_binding");
+log_media_upload_failure(_, _) ->
+    ok.
 
 format_ip({{A, B, C, D}, _Port}) ->
     list_to_binary(io_lib:format("~B.~B.~B.~B", [A, B, C, D]));

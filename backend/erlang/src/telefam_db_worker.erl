@@ -52,12 +52,19 @@ terminate(_Reason, #state{conn = Conn}) ->
     epgsql:close(Conn),
     ok.
 
+env_or_default(Key, Default) ->
+    case os:getenv(Key) of
+        false -> Default;
+        "" -> Default;
+        Val -> Val
+    end.
+
 connect(Args) ->
     Host = proplists:get_value(host, Args, "127.0.0.1"),
     Port = proplists:get_value(port, Args, 5432),
     Db = proplists:get_value(database, Args, "telefam"),
     User = proplists:get_value(username, Args, "telefam_app"),
-    Pass = proplists:get_value(password, Args, ""),
+    Pass = env_or_default("PG_PASSWORD", ""),
     epgsql:connect(#{
         host => Host,
         port => Port,

@@ -19,8 +19,7 @@ init([]) ->
         {host, env_or_default("PG_HOST", "127.0.0.1")},
         {port, list_to_integer(env_or_default("PG_PORT", "5432"))},
         {database, env_or_default("PG_DATABASE", "telefam")},
-        {username, env_or_default("PG_USER", "telefam_app")},
-        {password, env_or_default("PG_PASSWORD", "")}
+        {username, env_or_default("PG_USER", "telefam_app")}
     ],
     SupFlags = #{
         strategy => one_for_one,

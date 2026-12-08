@@ -88,7 +88,13 @@ fetch_jwks(Provider, Url) ->
         [{Provider, Keys, ExpiresAt}] when ExpiresAt > Now ->
             Keys;
         _ ->
-            case httpc:request(get, {Url, []}, [{ssl, [{verify, verify_peer}, {cacerts, public_key:cacerts_get()}]}, {timeout, 4000}], []) of
+            TlsOptions = [
+                {verify, verify_peer},
+                {cacerts, public_key:cacerts_get()},
+                {server_name_indication, jwks_server_name(Provider)},
+                {customize_hostname_check, [{match_fun, public_key:pkix_verify_hostname_match_fun(https)}]}
+            ],
+            case httpc:request(get, {Url, []}, [{ssl, TlsOptions}, {timeout, 4000}], []) of
                 {ok, {{_, 200, _}, _Headers, Body}} ->
                     #{<<"keys">> := Keys} = jsx:decode(list_to_binary(Body), [return_maps]),
                     ets:insert(?JWKS_TABLE, {Provider, Keys, Now + 3600}),
@@ -97,6 +103,9 @@ fetch_jwks(Provider, Url) ->
                     []
             end
     end.
+
+jwks_server_name(google) -> "www.googleapis.com";
+jwks_server_name(apple) -> "appleid.apple.com".
 
 find_key([], _Kid) -> error;
 find_key([Key | Rest], Kid) ->
